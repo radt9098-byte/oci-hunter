@@ -76,6 +76,7 @@ STATUS_DIR = BASE_DIR / ".oci_hunter_status"
 STATUS_FILE = STATUS_DIR / "last_status_at"
 STATUS_SENT_MARKER = STATUS_DIR / "sent"
 TELEGRAM_OFFSET_FILE = STATUS_DIR / "telegram_offset"
+ATTEMPT_HISTORY_FILE = STATUS_DIR / "attempts.jsonl"
 
 CAPACITY_RETRY_MIN_SECONDS = 5 * 60
 CAPACITY_RETRY_MAX_SECONDS = 10 * 60
@@ -1066,6 +1067,9 @@ class Hunter:
         self._last_job_state = ""
         self._telegram_offset: int | None = self._load_telegram_offset()
         self._telegram_polling = True
+        self._attempt_history: list[dict[str, str]] = (
+            self._load_attempt_history() if loop else []
+        )
 
         if once:
             # The restored GitHub Actions cache may contain the marker from a
@@ -1246,6 +1250,41 @@ class Hunter:
         except (OSError, ValueError):
             return None
 
+    def _load_attempt_history(self) -> list[dict[str, str]]:
+        try:
+            raw = ATTEMPT_HISTORY_FILE.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        history: list[dict[str, str]] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and item.get("at") and item.get("result"):
+                history.append(
+                    {"at": str(item["at"]), "result": str(item["result"])}
+                )
+        return history[-20:]
+
+    def _record_attempt(self, result: str) -> None:
+        if not self.loop:
+            return
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self._attempt_history.append({"at": stamp, "result": result})
+        self._attempt_history = self._attempt_history[-20:]
+        try:
+            STATUS_DIR.mkdir(parents=True, exist_ok=True)
+            lines = [json.dumps(item) for item in self._attempt_history]
+            ATTEMPT_HISTORY_FILE.write_text(
+                "\n".join(lines) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            self.log.warning("Could not save the attempt history: %s", exc)
+
     def _save_telegram_offset(self) -> None:
         if self._telegram_offset is None:
             return
@@ -1267,6 +1306,11 @@ class Hunter:
         lines.append(f"Last result: {self.last_reason or 'no attempt finished yet'}")
         if self._last_job_id:
             lines.append(f"Last job: {self._last_job_id} ({self._last_job_state})")
+        if self._attempt_history:
+            lines.append("")
+            lines.append("Recent attempts:")
+            for item in self._attempt_history[-6:]:
+                lines.append(f"  {item['at'][11:16]} UTC — {item['result']}")
         if self._next_attempt_at is not None:
             wait = int((self._next_attempt_at - time.monotonic()) // 60)
             if wait >= 0:
@@ -1973,6 +2017,7 @@ class Hunter:
 
         name = getattr(instance, "display_name", None) or "unnamed"
         state = getattr(instance, "lifecycle_state", None) or "unknown"
+        self.last_reason = "server already exists"
         self.log.info(
             "The stack already contains instance '%s' (state %s). There is "
             "nothing left to create, so the hunt is complete.",
@@ -2002,8 +2047,10 @@ class Hunter:
         still continues, because only a created server should stop it.
         """
         try:
+            self.last_reason = ""
             return self._attempt_once_inner()
         except RateLimited:
+            self.last_reason = "Oracle rate limit (HTTP 429)"
             return self.ATTEMPT_RATE_LIMITED
 
     def _attempt_once_inner(self) -> str:
@@ -2017,6 +2064,7 @@ class Hunter:
         job = self.find_active_job()
         if job is not None:
             if not self.loop:
+                self.last_reason = "waiting for an existing job"
                 self.log.info(
                     "A job is already running on the stack (job %s, state %s, "
                     "operation %s). Skipping this run; the next scheduled run "
@@ -2033,6 +2081,7 @@ class Hunter:
                 job.lifecycle_state,
                 job.operation,
             )
+            self.last_reason = "waiting for an existing job"
             job = self.wait_for_job(job.id, wait_limit)
         else:
             self.attempts += 1
@@ -2049,6 +2098,7 @@ class Hunter:
                         "Another job started at the same time. Skipping this "
                         "attempt; the next one will check again."
                     )
+                    self.last_reason = "another job started at the same time"
                     return self.ATTEMPT_RETRY
                 raise
             job = self.wait_for_job(job.id, wait_limit)
@@ -2211,7 +2261,10 @@ class Hunter:
                 outcome = self.ATTEMPT_FAILED
 
             if outcome == self.ATTEMPT_SUCCESS:
+                self._record_attempt(self.last_reason or "server created")
                 return 0
+
+            self._record_attempt(self.last_reason or outcome)
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
