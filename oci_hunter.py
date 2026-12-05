@@ -2304,6 +2304,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _keep_chain_alive(
+    github: GitHubActions,
+    loop: bool,
+    wait_seconds: int = LOOP_INTERVAL_SECONDS,
+) -> None:
+    """Queue the next run after a startup problem.
+
+    A run that cannot start still must not end the chain. Waiting first avoids a
+    tight loop of failing runs when a setting is wrong.
+    """
+    logger = logging.getLogger(__name__)
+    if not loop or not github.available:
+        return
+    if github.workflow_is_disabled():
+        logger.info("The workflow is disabled, so the next run is not queued.")
+        return
+    logger.info(
+        "Waiting %d minute(s) before queuing the next run so the hunt keeps "
+        "going even though this run could not start.",
+        max(1, wait_seconds // 60),
+    )
+    sleep_interruptible(wait_seconds)
+    github.dispatch_workflow()
+
+
 def run_once_from_environment(loop: bool = False) -> int:
     """GitHub Actions mode used by the workflow."""
     logger = logging.getLogger(__name__)
@@ -2317,6 +2342,7 @@ def run_once_from_environment(loop: bool = False) -> int:
             logger.error(
                 "Fix the GitHub repository secrets, then run the workflow again."
             )
+            _keep_chain_alive(github, loop)
             return 2
 
         # A restored cache may contain the marker from an earlier run. Only a
@@ -2326,11 +2352,15 @@ def run_once_from_environment(loop: bool = False) -> int:
         except OSError:
             pass
 
-        return run_app(settings, once=True, github=github, loop=loop)
+        result = run_app(settings, once=True, github=github, loop=loop)
+        if result != 0:
+            _keep_chain_alive(github, loop)
+        return result
     except RateLimited:
         logger.warning(
             "Oracle rate limit. Ending this run; the next run will try again."
         )
+        _keep_chain_alive(github, loop, RATE_LIMIT_BACKOFF_SECONDS)
         return 0
     except StopRequested:
         logger.info(
@@ -2346,6 +2376,7 @@ def run_once_from_environment(loop: bool = False) -> int:
         return 0
     except Exception:
         logger.exception("Unexpected error in GitHub mode.")
+        _keep_chain_alive(github, loop)
         return 1
     finally:
         # The private key and config file only exist for the duration of the run.
