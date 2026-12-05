@@ -1,0 +1,63 @@
+name: OCI Hunter Watchdog
+
+# Safety net for the hunt. The hunter run normally queues its own successor
+# before it exits, but a run that is killed hard (job timeout, runner problem,
+# GitHub incident) cannot do that. This workflow fires whenever a hunt run
+# finishes and starts a new one if nothing is queued or running.
+#
+# It never starts a hunt after a real success: the hunter disables the workflow
+# when the server exists, and a disabled workflow is left alone here.
+
+on:
+  workflow_run:
+    workflows: ["OCI Hunter"]
+    types: [completed]
+  # Tertiary net in case a workflow_run event is ever missed.
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: oci-hunter-watchdog
+  cancel-in-progress: false
+
+jobs:
+  keep-hunting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Start a new hunt when none is running
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Give GitHub a moment to list a successor that the finished run
+          # queued just before it exited.
+          sleep 30
+
+          state=$(gh api "repos/$REPO/actions/workflows/oci_hunter.yml" --jq .state)
+          echo "Workflow state: $state"
+          if [ "$state" != "active" ]; then
+            echo "The workflow is not active (the server was created or it was disabled). Nothing to do."
+            exit 0
+          fi
+
+          active=$(gh api "repos/$REPO/actions/workflows/oci_hunter.yml/runs?per_page=30" \
+            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending")] | length')
+          echo "Queued or running hunt runs: $active"
+          if [ "$active" -gt 0 ]; then
+            echo "A hunt is already queued or running. Nothing to do."
+            exit 0
+          fi
+
+          echo "No hunt is running. Starting one."
+          gh api -X POST "repos/$REPO/actions/workflows/oci_hunter.yml/dispatches" \
+            -f ref=main
+          echo "Started a new hunt."

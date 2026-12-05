@@ -17,6 +17,12 @@ itself, so a late or skipped GitHub schedule cannot stop the hunt.
 - If the stack already contains a server, the run stops so no second instance
   is created.
 
+A second workflow, **OCI Hunter Watchdog**, is the safety net. It wakes up when
+a hunt run finishes and starts a new one if nothing is queued or running. That
+covers a run that was killed hard (job timeout, runner or GitHub problem) and
+could not queue its own successor. It never restarts the hunt after a real
+success, because the hunt disables the workflow when the server exists.
+
 > **Use one hunter at a time.** Stop the Windows PC version before you start
 > the GitHub version. Two hunters can race each other and create unnecessary
 > jobs.
