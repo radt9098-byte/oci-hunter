@@ -1,0 +1,14 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.log
+oci_hunter.lock
+STOP
+DONE
+LAST_RESULT.txt
+
+# OCI credentials: never upload these to GitHub.
+*.pem
+oci_config*
+.oci_hunter_status/

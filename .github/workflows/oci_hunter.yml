@@ -1,0 +1,79 @@
+name: OCI Hunter
+
+# Runs the same hunt as the Windows PC version, but from GitHub's servers.
+# Every run makes at most one APPLY attempt and then exits.
+on:
+  schedule:
+    # GitHub's shortest allowed interval is 5 minutes. Scheduled runs can be
+    # delayed when GitHub is busy, so 10 minutes is a safer choice.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+# The workflow disables itself after success or a non-retryable error, which
+# needs actions: write. Checking out the repository needs contents: read.
+permissions:
+  contents: read
+  actions: write
+
+# Never let two runs work on the stack at the same time. A run that is still
+# going (for example a long APPLY job) makes the next scheduled run wait.
+concurrency:
+  group: oci-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # The "still trying" message is limited to once every 6 hours. GitHub
+      # runners are fresh machines, so the timestamp is carried between runs in
+      # the Actions cache.
+      - name: Restore the status timestamp
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .oci_hunter_status
+          key: oci-hunter-status-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            oci-hunter-status-
+
+      - name: Run OCI Hunter once
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          STACK_OCID: ${{ secrets.STACK_OCID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_WORKFLOW_FILE: oci_hunter.yml
+          PYTHONUNBUFFERED: "1"
+        run: python oci_hunter.py --once
+
+      # Only save when this run actually sent a "still trying" message. The
+      # script deletes the marker at startup, so a stale cache cannot trigger
+      # a save on its own.
+      - name: Save the status timestamp
+        if: always() && hashFiles('.oci_hunter_status/sent') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .oci_hunter_status
+          key: oci-hunter-status-${{ github.run_id }}-${{ github.run_attempt }}
