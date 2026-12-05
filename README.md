@@ -8,8 +8,8 @@ You do **not** need to write or edit Python code. You only fill in one file
 (`.env`) and run two commands.
 
 > **Want it to run while your PC is off?** The same program also runs on GitHub
-> Actions every 10 minutes. See [`GITHUB_SETUP.md`](GITHUB_SETUP.md). Use one
-> version at a time, not both.
+> Actions, retrying every 10 minutes around the clock. See
+> [`GITHUB_SETUP.md`](GITHUB_SETUP.md). Use one version at a time, not both.
 
 ---
 

@@ -9,9 +9,12 @@ until the server is created, then sends a Telegram message.
 Two ways to run it:
 
   * Normal mode (Windows PC): reads settings from .env, keeps retrying forever.
-  * One-shot mode (GitHub Actions): ``python oci_hunter.py --once`` reads
-    settings from environment variables, makes exactly one attempt, then exits.
-    It is designed to be started by a GitHub Actions schedule every 10 minutes.
+  * GitHub Actions mode: ``python oci_hunter.py --loop`` reads settings from
+    environment variables and keeps hunting inside one run for up to about six
+    hours, then exits so the next scheduled run can continue. It never gives up
+    on its own: capacity errors, rate limits and API problems are retried. Only
+    a created server ends the schedule. ``--once`` is the same mode but makes a
+    single attempt, which is handy for a quick test.
 
 What it does:
   * reads credentials from your OCI config file (normal mode) or from
@@ -79,6 +82,14 @@ STATUS_INTERVAL_SECONDS = 3 * 60 * 60
 STATUS_ONCE_INTERVAL_SECONDS = 6 * 60 * 60
 RATE_LIMIT_BACKOFF_SECONDS = 30 * 60
 JOB_POLL_SECONDS = 30
+
+# GitHub Actions mode keeps hunting inside a single run instead of trusting the
+# schedule to fire on time. GitHub's cron is best-effort and can be late or
+# skipped, so one run tries every LOOP_INTERVAL_SECONDS for up to
+# LOOP_BUDGET_SECONDS. A hosted runner is killed after 6 hours, so 5h45m
+# leaves headroom for the final attempt to finish and the job to clean up.
+LOOP_INTERVAL_SECONDS = 10 * 60
+LOOP_BUDGET_SECONDS = 5 * 60 * 60 + 45 * 60
 
 ACTIVE_JOB_STATES = ("IN_PROGRESS", "ACCEPTED", "CANCELING")
 TERMINAL_JOB_STATES = {"SUCCEEDED", "FAILED", "CANCELED"}
@@ -764,6 +775,61 @@ class GitHubActions:
             return response
         return None
 
+    def workflow_is_disabled(self) -> bool | None:
+        """Return True when the workflow is disabled, None when unknown."""
+        if not self.available:
+            return None
+        workflow_id = quote(self.workflow_file, safe="")
+        response = self._request(
+            "GET", f"/repos/{self.repo}/actions/workflows/{workflow_id}"
+        )
+        if response is None or response.status_code != 200:
+            return None
+        try:
+            state = (response.json() or {}).get("state")
+        except ValueError:
+            return None
+        return state == "disabled_manually"
+
+    def dispatch_workflow(self) -> bool:
+        """Queue the next run of this workflow.
+
+        GitHub's cron is best-effort and sometimes skips a scheduled run, so
+        each long run queues its own successor before it exits. A run started
+        with GITHUB_TOKEN is allowed to create a workflow_dispatch run.
+        """
+        logger = logging.getLogger(__name__)
+        if not self.available:
+            logger.info(
+                "Not running inside GitHub Actions, so there is no workflow to queue."
+            )
+            return True
+
+        ref = (os.getenv("GITHUB_REF_NAME") or "main").strip() or "main"
+        workflow_id = quote(self.workflow_file, safe="")
+        response = self._request(
+            "POST",
+            f"/repos/{self.repo}/actions/workflows/{workflow_id}/dispatches",
+            json={"ref": ref},
+        )
+        if response is None:
+            logger.error("GitHub API did not respond while queuing the next run.")
+            return False
+        if response.status_code in (200, 204):
+            logger.info(
+                "Queued the next run of '%s' on branch '%s'.",
+                self.workflow_file,
+                ref,
+            )
+            return True
+
+        logger.error(
+            "GitHub could not queue the next run (HTTP %s). The scheduled run "
+            "will still continue the hunt if the schedule fires.",
+            response.status_code,
+        )
+        return False
+
     def disable_workflow(self) -> bool:
         """Disable this workflow so the schedule stops. Requires actions: write."""
         logger = logging.getLogger(__name__)
@@ -946,6 +1012,9 @@ class Hunter:
         region: str,
         once: bool = False,
         github: GitHubActions | None = None,
+        loop: bool = False,
+        loop_interval: int = LOOP_INTERVAL_SECONDS,
+        loop_budget: int = LOOP_BUDGET_SECONDS,
     ) -> None:
         self.settings = settings
         self.client = client
@@ -954,6 +1023,9 @@ class Hunter:
         self.region = region
         self.once = once
         self.github = github
+        self.loop = loop
+        self.loop_interval = max(60, loop_interval)
+        self.loop_budget = max(self.loop_interval, loop_budget)
         self.log = logging.getLogger(__name__)
         self.attempts = 0
         self.last_status_at = time.monotonic()
@@ -1520,9 +1592,18 @@ class Hunter:
         text = redact(text)
         write_result(text)
         safe_send(self.telegram, text, "failure")
-        if self.once:
-            disable_workflow_or_warn(self.github, self.telegram, "a fatal error")
         self.log.error("Stopped because of a non-retryable problem.")
+
+    def report_problem(self, text: str) -> None:
+        """Report a problem without ever stopping the schedule.
+
+        The message is throttled to once every 6 hours so a broken setting does
+        not flood Telegram, but the hunt keeps going either way.
+        """
+        text = redact(text)
+        write_result(text)
+        self.log.error(text)
+        self.maybe_send_once_status(text)
 
     # -- main loop ---------------------------------------------------------
 
@@ -1530,7 +1611,8 @@ class Hunter:
         return self._run_with_errors(self._run)
 
     def run_once(self) -> int:
-        return self._run_with_errors(self._run_once)
+        action = self._run_loop if self.loop else self._run_once
+        return self._run_with_errors(action)
 
     def _run_with_errors(self, action: Callable[[], int]) -> int:
         try:
@@ -1561,7 +1643,8 @@ class Hunter:
             return 0
         except FatalOciError as exc:
             hint = (
-                "Check the run log, then re-enable the GitHub workflow."
+                "The GitHub workflow stays enabled, so the next run will try "
+                "again. Check the run log if this keeps happening."
                 if self.once
                 else "Check the log, then start the script again."
             )
@@ -1574,8 +1657,8 @@ class Hunter:
             return 1
         except oci.exceptions.ServiceError as exc:
             hint = (
-                "This is not a capacity problem, so I did not retry. "
-                "I will now disable the GitHub workflow."
+                "This is not a capacity problem, so I did not retry this time. "
+                "The GitHub workflow stays enabled and the hunt continues."
                 if self.once
                 else "This is not a capacity problem, so I did not retry."
             )
@@ -1707,6 +1790,162 @@ class Hunter:
             )
             return 1
 
+    ATTEMPT_SUCCESS = "success"
+    ATTEMPT_RETRY = "retry"
+    ATTEMPT_RATE_LIMITED = "rate_limited"
+    ATTEMPT_FAILED = "failed"
+
+    def stop_if_server_exists(self) -> bool:
+        """Stop the hunt when the stack already contains a server.
+
+        A run that finishes just after a success can leave one more scheduled
+        run queued. That run must not create a second instance, so it checks the
+        stack first and ends the schedule instead.
+        """
+        if not self.once:
+            return False
+
+        instance = None
+        for resource in self.list_stack_resources():
+            if not self.is_instance(resource):
+                continue
+            state = str(getattr(resource, "lifecycle_state", "") or "").upper()
+            if state in ("TERMINATED", "TERMINATING", "DELETED", "DELETING"):
+                continue
+            instance = resource
+            break
+        if instance is None:
+            return False
+
+        name = getattr(instance, "display_name", None) or "unnamed"
+        state = getattr(instance, "lifecycle_state", None) or "unknown"
+        self.log.info(
+            "The stack already contains instance '%s' (state %s). There is "
+            "nothing left to create, so the hunt is complete.",
+            name,
+            state,
+        )
+        text = (
+            "✅ OCI Hunter: the stack already has a server, so the hunt is "
+            "complete.\n\n"
+            f"Stack: {self.stack.display_name}\n"
+            f"Instance: {name}\n"
+            f"State: {state}\n\n"
+            "I am disabling the GitHub workflow so no extra instance is created."
+        )
+        write_result(text)
+        safe_send(self.telegram, text, "already created")
+        disable_workflow_or_warn(self.github, self.telegram, "an existing instance")
+        return True
+
+    def _attempt_once(self) -> str:
+        """Make one APPLY attempt and return what happened.
+
+        ``ATTEMPT_SUCCESS`` means the server exists. ``ATTEMPT_RETRY`` means the
+        next attempt may work (capacity, a job already running, a canceled job).
+        ``ATTEMPT_RATE_LIMITED`` means Oracle asked us to slow down.
+        ``ATTEMPT_FAILED`` means the job failed for another reason; the hunt
+        still continues, because only a created server should stop it.
+        """
+        try:
+            return self._attempt_once_inner()
+        except RateLimited:
+            return self.ATTEMPT_RATE_LIMITED
+
+    def _attempt_once_inner(self) -> str:
+        if self.stop_if_server_exists():
+            return self.ATTEMPT_SUCCESS
+
+        job = self.find_active_job()
+        if job is not None:
+            if not self.loop:
+                self.log.info(
+                    "A job is already running on the stack (job %s, state %s, "
+                    "operation %s). Skipping this run; the next scheduled run "
+                    "will check again.",
+                    job.id,
+                    job.lifecycle_state,
+                    job.operation,
+                )
+                return self.ATTEMPT_RETRY
+            self.log.info(
+                "A job is already running on the stack (job %s, state %s, "
+                "operation %s). Waiting for it instead of starting another one.",
+                job.id,
+                job.lifecycle_state,
+                job.operation,
+            )
+            job = self.wait_for_job(job.id)
+        else:
+            self.attempts += 1
+            self.log.info(
+                "Attempt %d: creating an APPLY job with AUTO_APPROVED plan.",
+                self.attempts,
+            )
+            try:
+                job = self.create_apply_job()
+            except oci.exceptions.ServiceError as exc:
+                if self._is_already_running_error(exc):
+                    self.attempts -= 1
+                    self.log.info(
+                        "Another job started at the same time. Skipping this "
+                        "attempt; the next one will check again."
+                    )
+                    return self.ATTEMPT_RETRY
+                raise
+            job = self.wait_for_job(job.id)
+
+        self.log.info(
+            "Job %s finished with state %s.", job.id, job.lifecycle_state
+        )
+
+        if job.lifecycle_state == "SUCCEEDED":
+            self.handle_success(job)
+            return self.ATTEMPT_SUCCESS
+
+        if job.lifecycle_state == "CANCELED":
+            details = getattr(job, "cancellation_details", None)
+            reason = getattr(details, "message", None) if details else None
+            text = (
+                "⚠️ OCI Hunter: the Apply job was canceled.\n\n"
+                f"Stack: {self.stack.display_name}\n"
+                f"Job: {job.id}\n"
+                f"Attempts: {self.attempts}\n"
+            )
+            if reason:
+                text += f"Reason: {reason}\n"
+            text += (
+                "\nI did not retry a canceled job. The hunt continues on the "
+                "next attempt."
+            )
+            self.report_problem(text)
+            return self.ATTEMPT_FAILED
+
+        detection_text, shown_error = self.failure_context(job)
+
+        if is_capacity_error(detection_text):
+            self.last_reason = "out of host capacity"
+            self.log.info(
+                "Capacity is full. The next attempt will try again."
+            )
+            self.maybe_send_once_status(
+                "The last attempt found no free A1 capacity. I am still "
+                "hunting and will keep trying."
+            )
+            return self.ATTEMPT_RETRY
+
+        self.report_problem(
+            "❌ OCI Hunter: the Apply job failed for a reason that is not "
+            "host capacity.\n\n"
+            f"Stack: {self.stack.display_name}\n"
+            f"Job: {job.id}\n"
+            f"State: {job.lifecycle_state}\n"
+            f"Attempts: {self.attempts}\n\n"
+            f"{shown_error}\n\n"
+            "I did not retry that job. The hunt continues on the next attempt."
+        )
+        return self.ATTEMPT_FAILED
+
     def _run_once(self) -> int:
         self.log.info("=" * 72)
         self.log.info(
@@ -1717,85 +1956,122 @@ class Hunter:
         )
         self.log.info("This run will make at most one APPLY attempt.")
 
-        job = self.find_active_job()
-        if job is not None:
-            self.log.info(
-                "A job is already running on the stack (job %s, state %s, "
-                "operation %s). Skipping this run; the next scheduled run will "
-                "check again.",
-                job.id,
-                job.lifecycle_state,
-                job.operation,
-            )
-            return 0
-
-        self.attempts += 1
-        self.log.info(
-            "Attempt %d: creating an APPLY job with AUTO_APPROVED plan.",
-            self.attempts,
-        )
-        try:
-            job = self.create_apply_job()
-        except oci.exceptions.ServiceError as exc:
-            if self._is_already_running_error(exc):
-                self.attempts -= 1
-                self.log.info(
-                    "Another job started at the same time. Skipping this run."
-                )
-                return 0
-            raise
-
-        job = self.wait_for_job(job.id)
-        self.log.info(
-            "Job %s finished with state %s.", job.id, job.lifecycle_state
-        )
-
-        if job.lifecycle_state == "SUCCEEDED":
-            return self.handle_success(job)
-
-        if job.lifecycle_state == "CANCELED":
-            details = getattr(job, "cancellation_details", None)
-            reason = getattr(details, "message", None) if details else None
-            text = (
-                "⚠️ OCI Hunter stopped: the Apply job was canceled.\n\n"
-                f"Stack: {self.stack.display_name}\n"
-                f"Job: {job.id}\n"
-                f"Attempts: {self.attempts}\n"
-            )
-            if reason:
-                text += f"Reason: {reason}\n"
-            text += (
-                "\nI did not retry a canceled job. I will now disable the "
-                "GitHub workflow."
-            )
-            self.fail(text)
-            return 1
-
-        detection_text, shown_error = self.failure_context(job)
-
-        if is_capacity_error(detection_text):
-            self.last_reason = "out of host capacity"
-            self.log.info(
-                "Capacity is full. Ending this run; the next scheduled run will "
-                "try again."
+        outcome = self._attempt_once()
+        if outcome == self.ATTEMPT_RATE_LIMITED:
+            self.log.warning(
+                "Oracle asked me to slow down (HTTP 429). Ending this run; the "
+                "next scheduled run will try again."
             )
             self.maybe_send_once_status(
-                "The last attempt found no free A1 capacity. I will check again "
+                "Oracle asked me to slow down (HTTP 429). I will check again "
                 "on the next scheduled run."
             )
-            return 0
+        return 0
 
-        self.fail(
-            "❌ OCI Hunter stopped: the Apply job failed for a reason that "
-            "is not host capacity.\n\n"
-            f"Stack: {self.stack.display_name}\n"
-            f"Job: {job.id}\n"
-            f"State: {job.lifecycle_state}\n"
-            f"Attempts: {self.attempts}\n\n"
-            f"{shown_error}\n\n"
-            "I did not retry. I will now disable the GitHub workflow."
+    def _run_loop(self) -> int:
+        deadline = time.monotonic() + self.loop_budget
+        self.log.info("=" * 72)
+        self.log.info(
+            "OCI Hunter --loop running. Stack '%s' (%s), region %s.",
+            self.stack.display_name,
+            self.stack.id,
+            self.region,
         )
-        return 1
+        self.log.info(
+            "This run will keep trying every %d minutes for up to %d minutes. "
+            "Only a created server stops the hunt.",
+            self.loop_interval // 60,
+            self.loop_budget // 60,
+        )
+
+        if self.github is not None and self.github.available:
+            disabled = self.github.workflow_is_disabled()
+            if disabled:
+                self.log.info(
+                    "The workflow is disabled (the server was already created), "
+                    "so this run will not create anything."
+                )
+                return 0
+
+        while True:
+            try:
+                outcome = self._attempt_once()
+            except StopRequested:
+                raise
+            except KeyboardInterrupt:
+                raise
+            except RateLimited:
+                outcome = self.ATTEMPT_RATE_LIMITED
+            except FatalOciError as exc:
+                self.report_problem(
+                    "❌ OCI Hunter: Oracle could not complete an API call.\n\n"
+                    f"{exc}\n\n"
+                    "This is usually a temporary Oracle or internet problem. "
+                    "The hunt continues on the next attempt."
+                )
+                outcome = self.ATTEMPT_FAILED
+            except oci.exceptions.ServiceError as exc:
+                self.report_problem(
+                    "❌ OCI Hunter: Oracle rejected an API request.\n\n"
+                    f"{describe_exception(exc)}\n\n"
+                    "Common causes: wrong STACK_OCID, the stack is in a "
+                    "different region, or the API key does not have permission. "
+                    "The hunt continues on the next attempt."
+                )
+                outcome = self.ATTEMPT_FAILED
+            except Exception as exc:
+                self.log.exception("Unexpected error")
+                self.report_problem(
+                    "❌ OCI Hunter: an unexpected error happened.\n\n"
+                    f"{type(exc).__name__}: {exc}\n\n"
+                    "See the GitHub run log for the full traceback. The hunt "
+                    "continues on the next attempt."
+                )
+                outcome = self.ATTEMPT_FAILED
+
+            if outcome == self.ATTEMPT_SUCCESS:
+                return 0
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.log.info(
+                    "This run has used its %d-minute budget. Ending now; the "
+                    "next run will continue the hunt.",
+                    self.loop_budget // 60,
+                )
+                self.queue_next_run()
+                return 0
+
+            if outcome == self.ATTEMPT_RATE_LIMITED:
+                wait = min(RATE_LIMIT_BACKOFF_SECONDS, remaining)
+                self.log.warning(
+                    "Oracle asked me to slow down (HTTP 429). Waiting %d "
+                    "minute(s) before the next attempt.",
+                    max(1, int(round(wait / 60))),
+                )
+                self.maybe_send_once_status(
+                    "Oracle asked me to slow down (HTTP 429). I will wait and "
+                    "then keep hunting."
+                )
+            else:
+                wait = min(self.loop_interval, remaining)
+                self.log.info(
+                    "Waiting %d minute(s) before the next attempt (%d minute(s) "
+                    "left in this run).",
+                    max(1, int(round(wait / 60))),
+                    max(1, int(round(remaining / 60))),
+                )
+            sleep_interruptible(wait)
+
+    def queue_next_run(self) -> None:
+        """Ask GitHub to start the next run so a missed schedule cannot stop us."""
+        if self.github is None or not self.github.available:
+            return
+        if not self.github.dispatch_workflow():
+            self.log.warning(
+                "The next run could not be queued. The schedule will continue "
+                "the hunt if GitHub fires it."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1808,22 +2084,34 @@ def _fail_once(
     telegram: Telegram | None,
     text: str,
 ) -> None:
-    """Report a startup problem in one-shot mode and stop the schedule."""
+    """Report a startup problem in GitHub mode.
+
+    The workflow is deliberately left enabled so the next scheduled run tries
+    again. Only a created server disables the schedule.
+    """
     message = redact(text)
     write_result(message)
     if telegram is not None:
         safe_send(telegram, message, "startup failure")
-    if github is not None:
-        if telegram is not None:
-            disable_workflow_or_warn(github, telegram, "a startup error")
-        elif github.available:
-            github.disable_workflow()
+
+
+def _env_seconds(name: str, default: int) -> int:
+    """Read a positive number of seconds from the environment."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 def run_app(
     settings: Settings,
     once: bool = False,
     github: GitHubActions | None = None,
+    loop: bool = False,
 ) -> int:
     logger = logging.getLogger(__name__)
 
@@ -1836,12 +2124,10 @@ def run_app(
         logger.error("Telegram setup problem: %s", exc)
         if once:
             logger.error(
-                "The GitHub workflow will be disabled because Telegram is not "
-                "working. Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the "
+                "The GitHub workflow stays enabled, so the next run will try "
+                "again. Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the "
                 "repository secrets."
             )
-            if github is not None and github.available:
-                github.disable_workflow()
         else:
             logger.error(
                 "Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env. "
@@ -1861,8 +2147,8 @@ def run_app(
                 "not usable.\n\n"
                 f"{exc}\n\n"
                 "Check the OCI_USER, OCI_FINGERPRINT, OCI_TENANCY, OCI_REGION "
-                "and OCI_PRIVATE_KEY secrets. I will now disable the GitHub "
-                "workflow.",
+                "and OCI_PRIVATE_KEY secrets. The workflow stays enabled, so "
+                "the next run will try again.",
             )
         return 2
 
@@ -1886,7 +2172,9 @@ def run_app(
         )
         logger.error("Could not read the stack: %s", describe_exception(exc))
         if once:
-            message += "\n\nI will now disable the GitHub workflow."
+            message += (
+                "\n\nThe workflow stays enabled, so the next run will try again."
+            )
             _fail_once(github, telegram, message)
         else:
             safe_send(telegram, message, "startup failure")
@@ -1899,7 +2187,9 @@ def run_app(
         )
         logger.exception("Could not read the stack")
         if once:
-            message += "\n\nI will now disable the GitHub workflow."
+            message += (
+                "\n\nThe workflow stays enabled, so the next run will try again."
+            )
             _fail_once(github, telegram, message)
         else:
             safe_send(telegram, message, "startup failure")
@@ -1914,8 +2204,8 @@ def run_app(
 
     if once:
         logger.info(
-            "One-shot mode: no start message is sent. The next scheduled run "
-            "will check the stack again if capacity is full."
+            "GitHub mode: no start message is sent. The hunt continues until a "
+            "server exists."
         )
     else:
         try:
@@ -1945,6 +2235,11 @@ def run_app(
         region=str(config.get("region")),
         once=once,
         github=github,
+        loop=loop,
+        loop_interval=_env_seconds(
+            "OCI_HUNTER_LOOP_INTERVAL_SECONDS", LOOP_INTERVAL_SECONDS
+        ),
+        loop_budget=_env_seconds("OCI_HUNTER_LOOP_SECONDS", LOOP_BUDGET_SECONDS),
     )
     return hunter.run_once() if once else hunter.run()
 
@@ -1956,19 +2251,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "until the server is created."
         )
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--loop",
+        action="store_true",
+        help=(
+            "GitHub Actions mode: read settings from environment variables and "
+            "keep hunting every 10 minutes for about 6 hours, then queue the "
+            "next run. This is what the workflow uses."
+        ),
+    )
+    mode.add_argument(
         "--once",
         action="store_true",
         help=(
             "GitHub Actions mode: read settings from environment variables, "
-            "make exactly one APPLY attempt, then exit."
+            "make exactly one APPLY attempt, then exit. Useful for a quick test."
         ),
     )
     return parser.parse_args(argv)
 
 
-def run_once_from_environment() -> int:
-    """One-shot mode used by the GitHub Actions workflow."""
+def run_once_from_environment(loop: bool = False) -> int:
+    """GitHub Actions mode used by the workflow."""
     logger = logging.getLogger(__name__)
     github = GitHubActions()
     temp_dir = Path(tempfile.mkdtemp(prefix="oci_hunter_"))
@@ -1989,11 +2294,10 @@ def run_once_from_environment() -> int:
         except OSError:
             pass
 
-        return run_app(settings, once=True, github=github)
+        return run_app(settings, once=True, github=github, loop=loop)
     except RateLimited:
         logger.warning(
-            "Oracle rate limit. Ending this run; the next scheduled run will "
-            "try again."
+            "Oracle rate limit. Ending this run; the next run will try again."
         )
         return 0
     except StopRequested:
@@ -2009,9 +2313,7 @@ def run_once_from_environment() -> int:
         )
         return 0
     except Exception:
-        logger.exception("Unexpected error in one-shot mode.")
-        if github.available:
-            github.disable_workflow()
+        logger.exception("Unexpected error in GitHub mode.")
         return 1
     finally:
         # The private key and config file only exist for the duration of the run.
@@ -2024,12 +2326,13 @@ def main(argv: list[str] | None = None) -> int:
     logger = logging.getLogger(__name__)
     logger.info("OCI Hunter starting (Python %s).", sys.version.split()[0])
 
-    if args.once:
+    if args.once or args.loop:
         logger.info(
-            "One-shot GitHub Actions mode: environment settings, one attempt, "
-            "no local .env, no lock file."
+            "GitHub Actions mode: environment settings, %s, no local .env, "
+            "no lock file.",
+            "continuous hunting inside this run" if args.loop else "one attempt",
         )
-        return run_once_from_environment()
+        return run_once_from_environment(loop=args.loop)
 
     try:
         check_stop()

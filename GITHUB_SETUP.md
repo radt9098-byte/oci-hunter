@@ -3,16 +3,19 @@
 This guide turns the same `oci_hunter.py` into a cloud version that keeps
 trying while your Windows PC is off.
 
-GitHub runs the script every 10 minutes. Each run makes **one** APPLY attempt
-on your existing Resource Manager stack, checks the result, and exits.
+GitHub runs the script continuously. Each run keeps trying for about six
+hours: it makes an APPLY attempt, checks the result, waits about 10 minutes,
+and tries again. When its six hours are nearly up, it queues the next run
+itself, so a late or skipped GitHub schedule cannot stop the hunt.
 
-- If Oracle has no free A1 capacity, the run ends without an error. The next
-  run tries again in about 10 minutes.
-- If a job is already running on the stack, the run skips and waits.
+- If Oracle has no free A1 capacity, the run waits and tries again.
+- If a job is already running on the stack, the run waits for it.
 - If the server is created, you get a Telegram message and the workflow turns
   itself off.
-- If Oracle returns any other error, you get a Telegram message and the
-  workflow turns itself off so it does not spam you.
+- If Oracle returns any other error, you get a Telegram message (at most once
+  every 6 hours) and the hunt keeps going. It never gives up on its own.
+- If the stack already contains a server, the run stops so no second instance
+  is created.
 
 > **Use one hunter at a time.** Stop the Windows PC version before you start
 > the GitHub version. Two hunters can race each other and create unnecessary
@@ -220,48 +223,55 @@ Do not wait for the schedule yet. Test it manually first.
 4. Leave the branch as `main` and click the green **Run workflow** button.
 5. Refresh the page after a few seconds. A new run appears.
 6. Click the run, then click the **hunt** job, then expand
-   **Run OCI Hunter once**.
+   **Run OCI Hunter**.
 
 The log shows what happened, for example:
 
 ```
-OCI Hunter --once running...
+OCI Hunter --loop running...
+This run will keep trying every 10 minutes for up to 345 minutes.
 Attempt 1: creating an APPLY job with AUTO_APPROVED plan.
 Job ... is now IN_PROGRESS.
 Job ... is now FAILED.
-Capacity is full. Ending this run; the next scheduled run will try again.
+Capacity is full. The next attempt will try again.
 ```
 
-A capacity failure is **success for the workflow**: the run ends with a green
-tick and the schedule tries again in 10 minutes. You may receive one
-"still trying" Telegram message, but never more than one every 6 hours.
+A capacity failure is **success for the workflow**: the run stays green and
+keeps trying every 10 minutes. You may receive one "still trying" Telegram
+message, but never more than one every 6 hours.
 
 ### What the first run should do
 
 | Result | What you should see |
 | --- | --- |
-| No capacity | Green run, no error. At most one "still trying" message every 6 hours |
-| Job already running | Green run, log says it is skipping |
+| No capacity | Green run, keeps retrying. At most one "still trying" message every 6 hours |
+| Job already running | The run waits for that job, then checks the result |
 | Server created | Telegram success message, workflow becomes disabled |
-| Any other error | Telegram error message, workflow becomes disabled |
+| Any other error | Telegram error message (at most once every 6 hours), hunt keeps going |
+| Stack already has a server | Telegram notice, workflow becomes disabled |
 
-If Telegram is not configured correctly, the workflow is disabled and the
-problem is written to the run log instead.
+If Telegram is not configured correctly, the error is written to the run log.
+The workflow stays enabled and keeps trying, so fix the secrets and it will
+recover on its own.
 
 ---
 
-## Step 7 - Let the schedule work
+## Step 7 - Let it run
 
-Nothing else is needed. GitHub starts the workflow about every 10 minutes.
+Nothing else is needed. Each run hunts for about 6 hours, then queues the next
+run itself. The schedule is only a backup.
 
 Things to know:
 
-- **Scheduled runs can be late.** GitHub may delay a run when its servers are
-  busy. A run may start a few minutes after the scheduled time. This is normal.
+- **A run lasts about 6 hours.** It tries every 10 minutes. GitHub stops a
+  hosted job after 6 hours, so the script stops at 5h45m and queues the next
+  run first.
+- **The run queues its own successor.** GitHub's schedule can be late or
+  skipped; the queued run is what keeps the hunt going. You may see runs
+  started by "workflow_dispatch" in addition to "schedule".
 - **Only the default branch is scheduled.** Keep the workflow file on `main`.
 - **One run at a time.** The workflow uses a concurrency group, so a new run
-  waits for the previous one. If a run is still going after 15 minutes, GitHub
-  stops it. The Oracle job is **not** canceled; the next run sees it and skips.
+  waits for the previous one.
 - **"Still trying" messages are limited.** You get at most one every 6 hours.
   The timestamp is stored in the Actions cache between runs.
 - **Public repositories can have scheduled workflows paused after 60 days with
@@ -282,7 +292,9 @@ Things to know:
 3. Click the **...** menu on the right and choose **Disable workflow**.
 
 A run that is already in progress continues until it finishes or hits the
-15-minute timeout. Disabling the workflow does not cancel the Oracle job.
+6-hour limit. Disabling the workflow does not cancel the Oracle job. Any run
+that was already queued checks the disabled state and exits without creating a
+job.
 
 To cancel the current run only, open the run and click **Cancel workflow**.
 The Oracle job keeps running in OCI.
@@ -318,8 +330,9 @@ stack you configured in `STACK_OCID`.
 | `HTTP 404` or `NotAuthorizedOrNotFound` | Wrong `STACK_OCID`, wrong region, or the API key user cannot see the stack |
 | Telegram message never arrives | Open Telegram and send `/start` to your bot. Check the bot token and chat id |
 | `could not disable its GitHub workflow` message | The workflow's `permissions` block is missing `actions: write`, or an organization policy blocks it. Disable the workflow by hand |
-| Workflow was disabled after an error | Read the Telegram message and the run log, fix the problem, then click **Enable workflow** |
-| Run stopped at 15 minutes | A long APPLY job hit the timeout. This is safe. The next run skips the running job and checks again later |
+| Errors repeat every 6 hours | Read the Telegram message and the run log, fix the problem. The hunt keeps trying by itself |
+| Run stopped at 6 hours | Normal. The run queued the next one before exiting. Look for a new run started by `workflow_dispatch` |
+| No run has started for over 6 hours | Open **Actions** and click **Run workflow** once. That restarts the self-queuing chain |
 
 ---
 
@@ -351,4 +364,4 @@ stack you configured in `STACK_OCID`.
 - [ ] First manual run checked
 - [ ] Telegram message received (or a quiet capacity run in the log)
 - [ ] Windows PC version stopped
-- [ ] Workflow disabled after success or a fatal error
+- [ ] Workflow disabled after success only

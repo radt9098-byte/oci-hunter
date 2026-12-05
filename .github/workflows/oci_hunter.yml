@@ -1,23 +1,31 @@
 name: OCI Hunter
 
 # Runs the same hunt as the Windows PC version, but from GitHub's servers.
-# Every run makes at most one APPLY attempt and then exits.
+# One run keeps trying every 10 minutes for about 6 hours. When its time is up
+# it queues the next run itself, so a late or skipped schedule cannot stop the
+# hunt. Only a created server ends it.
 on:
   schedule:
     # GitHub's shortest allowed interval is 5 minutes. Scheduled runs can be
-    # delayed when GitHub is busy, so 10 minutes is a safer choice. The minutes
-    # are offset from :00 and :30 because GitHub is busiest at those times.
+    # delayed or skipped when GitHub is busy, which is why each run also queues
+    # its own successor. The minutes are offset from :00 and :30 because GitHub
+    # is busiest at those times.
     - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
+    inputs:
+      loop_seconds:
+        description: "Test only: end this run after N seconds and queue the next one"
+        required: false
+        default: "0"
 
-# The workflow disables itself after success or a non-retryable error, which
-# needs actions: write. Checking out the repository needs contents: read.
+# Queuing and disabling the workflow needs actions: write. Checking out the
+# repository needs contents: read.
 permissions:
   contents: read
   actions: write
 
-# Never let two runs work on the stack at the same time. A run that is still
-# going (for example a long APPLY job) makes the next scheduled run wait.
+# Never let two runs work on the stack at the same time. A scheduled run that
+# arrives while this one is still hunting waits in the queue instead.
 concurrency:
   group: oci-hunter
   cancel-in-progress: false
@@ -25,7 +33,9 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # GitHub stops a hosted job after 6 hours. The script hunts for 5h45m and
+    # then queues the next run, leaving time for the last attempt to finish.
+    timeout-minutes: 355
 
     steps:
       - name: Check out the repository
@@ -53,7 +63,7 @@ jobs:
           restore-keys: |
             oci-hunter-status-
 
-      - name: Run OCI Hunter once
+      - name: Run OCI Hunter
         env:
           OCI_USER: ${{ secrets.OCI_USER }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -65,8 +75,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_WORKFLOW_FILE: oci_hunter.yml
+          OCI_HUNTER_LOOP_SECONDS: ${{ inputs.loop_seconds }}
           PYTHONUNBUFFERED: "1"
-        run: python oci_hunter.py --once
+        run: python oci_hunter.py --loop
 
       # Only save when this run actually sent a "still trying" message. The
       # script deletes the marker at startup, so a stale cache cannot trigger
