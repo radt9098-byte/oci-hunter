@@ -91,6 +91,10 @@ JOB_POLL_SECONDS = 30
 LOOP_INTERVAL_SECONDS = 10 * 60
 LOOP_BUDGET_SECONDS = 5 * 60 * 60 + 45 * 60
 
+# Stop watching a single APPLY job after this long so a stuck job cannot keep
+# the run from reaching its budget check and queuing the next run.
+JOB_WATCH_LIMIT_SECONDS = 25 * 60
+
 ACTIVE_JOB_STATES = ("IN_PROGRESS", "ACCEPTED", "CANCELING")
 TERMINAL_JOB_STATES = {"SUCCEEDED", "FAILED", "CANCELED"}
 
@@ -1026,6 +1030,7 @@ class Hunter:
         self.loop = loop
         self.loop_interval = max(60, loop_interval)
         self.loop_budget = max(self.loop_interval, loop_budget)
+        self._loop_deadline: float | None = None
         self.log = logging.getLogger(__name__)
         self.attempts = 0
         self.last_status_at = time.monotonic()
@@ -1252,7 +1257,8 @@ class Hunter:
             exc.message or ""
         ).lower()
 
-    def wait_for_job(self, job_id: str):
+    def wait_for_job(self, job_id: str, max_wait_seconds: int | None = None):
+        started = time.monotonic()
         last_state = None
         while True:
             job = self.call("read job", self.client.get_job, job_id).data
@@ -1263,6 +1269,19 @@ class Hunter:
                 last_state = job.lifecycle_state
 
             if job.lifecycle_state in TERMINAL_JOB_STATES:
+                return job
+
+            if (
+                max_wait_seconds is not None
+                and time.monotonic() - started >= max_wait_seconds
+            ):
+                self.log.warning(
+                    "Job %s is still %s after %d minutes. I will stop watching "
+                    "it for now and check again on the next attempt.",
+                    job.id,
+                    job.lifecycle_state,
+                    max_wait_seconds // 60,
+                )
                 return job
 
             self.maybe_send_status()
@@ -1856,6 +1875,10 @@ class Hunter:
         if self.stop_if_server_exists():
             return self.ATTEMPT_SUCCESS
 
+        wait_limit = JOB_WATCH_LIMIT_SECONDS if self.loop else None
+        if wait_limit is not None and self._loop_deadline is not None:
+            remaining = int(self._loop_deadline - time.monotonic())
+            wait_limit = max(60, min(wait_limit, remaining))
         job = self.find_active_job()
         if job is not None:
             if not self.loop:
@@ -1875,7 +1898,7 @@ class Hunter:
                 job.lifecycle_state,
                 job.operation,
             )
-            job = self.wait_for_job(job.id)
+            job = self.wait_for_job(job.id, wait_limit)
         else:
             self.attempts += 1
             self.log.info(
@@ -1893,7 +1916,15 @@ class Hunter:
                     )
                     return self.ATTEMPT_RETRY
                 raise
-            job = self.wait_for_job(job.id)
+            job = self.wait_for_job(job.id, wait_limit)
+
+        if job.lifecycle_state not in TERMINAL_JOB_STATES:
+            self.log.info(
+                "Job %s is still %s. The next attempt will check it again.",
+                job.id,
+                job.lifecycle_state,
+            )
+            return self.ATTEMPT_RETRY
 
         self.log.info(
             "Job %s finished with state %s.", job.id, job.lifecycle_state
@@ -1970,6 +2001,7 @@ class Hunter:
 
     def _run_loop(self) -> int:
         deadline = time.monotonic() + self.loop_budget
+        self._loop_deadline = deadline
         self.log.info("=" * 72)
         self.log.info(
             "OCI Hunter --loop running. Stack '%s' (%s), region %s.",
