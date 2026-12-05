@@ -5,8 +5,9 @@ name: OCI Hunter
 on:
   schedule:
     # GitHub's shortest allowed interval is 5 minutes. Scheduled runs can be
-    # delayed when GitHub is busy, so 10 minutes is a safer choice.
-    - cron: "*/10 * * * *"
+    # delayed when GitHub is busy, so 10 minutes is a safer choice. The minutes
+    # are offset from :00 and :30 because GitHub is busiest at those times.
+    - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
 
 # The workflow disables itself after success or a non-retryable error, which
