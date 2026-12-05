@@ -283,6 +283,22 @@ Things to know:
 
 ---
 
+## Ask the bot for an update
+
+Send any message to your bot on Telegram (for example `status`). The hunt
+answers within about a minute with:
+
+- how long the current run has been going,
+- how many attempts it has made,
+- the last result (for example "out of host capacity"),
+- when the next attempt will start.
+
+Only the chat in `TELEGRAM_CHAT_ID` gets an answer, so nobody else can query
+the bot. If you set a webhook on the bot, message reading is turned off and the
+log says so; remove the webhook to use status requests.
+
+---
+
 ## Stopping the GitHub version
 
 ### Stop it now

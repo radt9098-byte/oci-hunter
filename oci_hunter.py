@@ -75,6 +75,7 @@ RESULT_FILE = BASE_DIR / "LAST_RESULT.txt"
 STATUS_DIR = BASE_DIR / ".oci_hunter_status"
 STATUS_FILE = STATUS_DIR / "last_status_at"
 STATUS_SENT_MARKER = STATUS_DIR / "sent"
+TELEGRAM_OFFSET_FILE = STATUS_DIR / "telegram_offset"
 
 CAPACITY_RETRY_MIN_SECONDS = 5 * 60
 CAPACITY_RETRY_MAX_SECONDS = 10 * 60
@@ -94,6 +95,9 @@ LOOP_BUDGET_SECONDS = 5 * 60 * 60 + 45 * 60
 # Stop watching a single APPLY job after this long so a stuck job cannot keep
 # the run from reaching its budget check and queuing the next run.
 JOB_WATCH_LIMIT_SECONDS = 25 * 60
+
+# How often to check Telegram for a status request while waiting.
+TELEGRAM_POLL_SECONDS = 30
 
 ACTIVE_JOB_STATES = ("IN_PROGRESS", "ACCEPTED", "CANCELING")
 TERMINAL_JOB_STATES = {"SUCCEEDED", "FAILED", "CANCELED"}
@@ -584,6 +588,25 @@ class Telegram:
         self._chat_id = chat_id
         self._session = requests.Session()
 
+    @property
+    def chat_id(self) -> str:
+        return self._chat_id
+
+    def get_updates(self, offset: int | None = None) -> list[dict[str, Any]]:
+        """Read new Telegram messages without a webhook.
+
+        ``offset`` is the id of the first update to return; older updates are
+        confirmed and forgotten by Telegram.
+        """
+        payload: dict[str, Any] = {
+            "timeout": 0,
+            "allowed_updates": ["message"],
+        }
+        if offset is not None:
+            payload["offset"] = offset
+        result = self._api("getUpdates", payload)
+        return result or []
+
     def _api(self, method: str, payload: dict[str, Any] | None = None) -> Any:
         url = f"https://api.telegram.org/bot{self._token}/{method}"
         delay = 3.0
@@ -1037,6 +1060,12 @@ class Hunter:
         self.last_reason = ""
         self.last_rate_limit_at = 0.0
         self._job_logs_cache: dict[str, list[str]] = {}
+        self._run_started_at: datetime | None = None
+        self._next_attempt_at: float | None = None
+        self._last_job_id = ""
+        self._last_job_state = ""
+        self._telegram_offset: int | None = self._load_telegram_offset()
+        self._telegram_polling = True
 
         if once:
             # The restored GitHub Actions cache may contain the marker from a
@@ -1208,6 +1237,111 @@ class Hunter:
             self.log.error("Could not send the 'still trying' message: %s", exc)
             return False
 
+    # -- Telegram status requests ------------------------------------------
+
+    def _load_telegram_offset(self) -> int | None:
+        try:
+            raw = TELEGRAM_OFFSET_FILE.read_text(encoding="utf-8").strip()
+            return int(raw)
+        except (OSError, ValueError):
+            return None
+
+    def _save_telegram_offset(self) -> None:
+        if self._telegram_offset is None:
+            return
+        try:
+            STATUS_DIR.mkdir(parents=True, exist_ok=True)
+            TELEGRAM_OFFSET_FILE.write_text(
+                str(self._telegram_offset), encoding="utf-8"
+            )
+        except OSError as exc:
+            self.log.warning("Could not save the Telegram offset: %s", exc)
+
+    def build_status_message(self) -> str:
+        now = datetime.now(timezone.utc)
+        lines = ["🔎 OCI Hunter status", "", f"Stack: {self.stack.display_name}"]
+        if self._run_started_at is not None:
+            minutes = int((now - self._run_started_at).total_seconds() // 60)
+            lines.append(f"Running for: {minutes} minute(s)")
+        lines.append(f"Attempts this run: {self.attempts}")
+        lines.append(f"Last result: {self.last_reason or 'no attempt finished yet'}")
+        if self._last_job_id:
+            lines.append(f"Last job: {self._last_job_id} ({self._last_job_state})")
+        if self._next_attempt_at is not None:
+            wait = int((self._next_attempt_at - time.monotonic()) // 60)
+            if wait >= 0:
+                lines.append(f"Next attempt: in about {max(1, wait)} minute(s)")
+        run_url = self.github.run_url if self.github is not None else ""
+        if run_url:
+            lines.append(f"Run: {run_url}")
+        lines.append("")
+        lines.append("I am still hunting. I will message you when the server exists.")
+        return "\n".join(lines)
+
+    def poll_telegram(self) -> None:
+        """Answer a status request sent to the bot.
+
+        Only the configured chat is answered, so a stranger who finds the bot
+        cannot ask it anything.
+        """
+        if not (self.once and self.loop) or not self._telegram_polling:
+            return
+
+        first_poll = self._telegram_offset is None
+        try:
+            updates = self.telegram.get_updates(self._telegram_offset)
+        except StopRequested:
+            raise
+        except Exception as exc:
+            text = str(exc).lower()
+            if "409" in text or "conflict" in text or "webhook" in text:
+                self._telegram_polling = False
+                self.log.warning(
+                    "Telegram has a webhook set, so status requests cannot be "
+                    "read. Remove the webhook to use them."
+                )
+            else:
+                self.log.warning("Could not read Telegram messages: %s", exc)
+            return
+
+        # On the first poll of a run, ignore messages older than an hour so an
+        # old backlog does not cause a burst of replies.
+        cutoff = time.time() - 3600 if first_poll else None
+        for update in updates:
+            update_id = int(update.get("update_id") or 0)
+            if update_id:
+                self._telegram_offset = update_id + 1
+            message = update.get("message") or {}
+            chat = message.get("chat") or {}
+            if str(chat.get("id")) != str(self.telegram.chat_id):
+                continue
+            if not (message.get("text") or "").strip():
+                continue
+            if cutoff is not None and float(message.get("date") or 0) < cutoff:
+                continue
+            try:
+                self.telegram.send_message(self.build_status_message())
+                self.log.info("Sent a Telegram status reply.")
+            except StopRequested:
+                raise
+            except Exception as exc:
+                self.log.error("Could not send the Telegram status reply: %s", exc)
+
+        if updates:
+            self._save_telegram_offset()
+
+    def _wait_between_attempts(self, seconds: int) -> None:
+        """Wait, checking Telegram now and then for a status request."""
+        end = time.monotonic() + seconds
+        self._next_attempt_at = end
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_interruptible(min(TELEGRAM_POLL_SECONDS, remaining))
+            self.poll_telegram()
+        self._next_attempt_at = None
+
     # -- jobs --------------------------------------------------------------
 
     def find_active_job(self):
@@ -1285,6 +1419,7 @@ class Hunter:
                 return job
 
             self.maybe_send_status()
+            self.poll_telegram()
             sleep_interruptible(JOB_POLL_SECONDS)
 
     # -- failure information ----------------------------------------------
@@ -1918,7 +2053,11 @@ class Hunter:
                 raise
             job = self.wait_for_job(job.id, wait_limit)
 
+        self._last_job_id = job.id
+        self._last_job_state = job.lifecycle_state
+
         if job.lifecycle_state not in TERMINAL_JOB_STATES:
+            self.last_reason = "still waiting for the running APPLY job"
             self.log.info(
                 "Job %s is still %s. The next attempt will check it again.",
                 job.id,
@@ -1931,10 +2070,12 @@ class Hunter:
         )
 
         if job.lifecycle_state == "SUCCEEDED":
+            self.last_reason = "server created"
             self.handle_success(job)
             return self.ATTEMPT_SUCCESS
 
         if job.lifecycle_state == "CANCELED":
+            self.last_reason = "apply job canceled"
             details = getattr(job, "cancellation_details", None)
             reason = getattr(details, "message", None) if details else None
             text = (
@@ -1975,6 +2116,7 @@ class Hunter:
             f"{shown_error}\n\n"
             "I did not retry that job. The hunt continues on the next attempt."
         )
+        self.last_reason = "apply job failed (not capacity)"
         return self.ATTEMPT_FAILED
 
     def _run_once(self) -> int:
@@ -2002,6 +2144,7 @@ class Hunter:
     def _run_loop(self) -> int:
         deadline = time.monotonic() + self.loop_budget
         self._loop_deadline = deadline
+        self._run_started_at = datetime.now(timezone.utc)
         self.log.info("=" * 72)
         self.log.info(
             "OCI Hunter --loop running. Stack '%s' (%s), region %s.",
@@ -2025,6 +2168,8 @@ class Hunter:
                 )
                 return 0
 
+        self.poll_telegram()
+
         while True:
             try:
                 outcome = self._attempt_once()
@@ -2033,8 +2178,10 @@ class Hunter:
             except KeyboardInterrupt:
                 raise
             except RateLimited:
+                self.last_reason = "Oracle rate limit (HTTP 429)"
                 outcome = self.ATTEMPT_RATE_LIMITED
             except FatalOciError as exc:
+                self.last_reason = "Oracle API problem"
                 self.report_problem(
                     "❌ OCI Hunter: Oracle could not complete an API call.\n\n"
                     f"{exc}\n\n"
@@ -2043,6 +2190,7 @@ class Hunter:
                 )
                 outcome = self.ATTEMPT_FAILED
             except oci.exceptions.ServiceError as exc:
+                self.last_reason = "Oracle rejected an API request"
                 self.report_problem(
                     "❌ OCI Hunter: Oracle rejected an API request.\n\n"
                     f"{describe_exception(exc)}\n\n"
@@ -2053,6 +2201,7 @@ class Hunter:
                 outcome = self.ATTEMPT_FAILED
             except Exception as exc:
                 self.log.exception("Unexpected error")
+                self.last_reason = "unexpected error"
                 self.report_problem(
                     "❌ OCI Hunter: an unexpected error happened.\n\n"
                     f"{type(exc).__name__}: {exc}\n\n"
@@ -2093,7 +2242,7 @@ class Hunter:
                     max(1, int(round(wait / 60))),
                     max(1, int(round(remaining / 60))),
                 )
-            sleep_interruptible(wait)
+            self._wait_between_attempts(wait)
 
     def queue_next_run(self) -> None:
         """Ask GitHub to start the next run so a missed schedule cannot stop us."""

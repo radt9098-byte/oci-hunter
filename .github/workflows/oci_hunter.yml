@@ -79,11 +79,11 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: python oci_hunter.py --loop
 
-      # Only save when this run actually sent a "still trying" message. The
-      # script deletes the marker at startup, so a stale cache cannot trigger
-      # a save on its own.
+      # Only save when this run sent a "still trying" message or read Telegram
+      # messages. The script deletes the marker at startup, so a stale cache
+      # cannot trigger a save on its own.
       - name: Save the status timestamp
-        if: always() && hashFiles('.oci_hunter_status/sent') != ''
+        if: always() && (hashFiles('.oci_hunter_status/sent') != '' || hashFiles('.oci_hunter_status/telegram_offset') != '')
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
